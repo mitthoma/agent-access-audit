@@ -1,0 +1,21 @@
+# An example of what not to do. It is the shape behind the public incidents:
+# anyone can open an issue, its title goes into the prompt, and the job can
+# write to the repository and read a publishing token.
+name: Triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anthropics/claude-code-action@v1
+        with:
+          prompt: "Triage this issue: ${{ github.event.issue.title }}"
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
