@@ -1,0 +1,16 @@
+{
+  "name": "agent-access-audit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reads a repository and reports where outside text can reach a coding agent that holds write access or secrets.",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "bin": { "agent-access-audit": "src/cli.ts" },
+  "scripts": {
+    "test": "node --test \"src/*.test.ts\"",
+    "audit": "node src/cli.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.8.0"
+  }
+}
