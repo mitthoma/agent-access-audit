@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { auditRepo, auditSettings, auditWorkflow, render } from './audit.ts';
 
 // The shape behind the public incidents: anyone opens an issue, its title goes
@@ -191,4 +195,126 @@ test('a repository with no agents says so plainly', () => {
   const text = render(auditRepo([], () => null), 'empty');
   assert.match(text, /0 workflow files read\. 0 jobs run a coding agent\./);
   assert.doesNotMatch(text, /FINDINGS/);
+});
+
+// ---- added after running the tool on 60 public projects ----
+
+const job = (steps: string, head = 'on: workflow_dispatch\npermissions: {}') => `${head}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n${steps}`;
+
+test('Goose, Continue, Copilot and a command at the end of a path are recognised', () => {
+  const agentOf = (run: string) => auditWorkflow('.github/workflows/x.yml', job(`      - run: ${run}\n`)).agentJobs[0]?.agent;
+  assert.equal(agentOf('goose run --recipe /tmp/recipe.yaml'), 'Goose');
+  assert.equal(agentOf('cn -p --agent some/agent "The current directory"'), 'Continue');
+  assert.equal(agentOf('copilot -p "summarise the diff"'), 'Copilot');
+  assert.equal(agentOf('GH_AW_COPILOT_BIN="${RUNNER_TEMP}/gh-aw/bin/copilot"'), 'Copilot');
+  assert.equal(agentOf('./node_modules/.bin/claude -p "review"'), 'Claude Code');
+  assert.equal(agentOf('opencode github run'), 'opencode');
+  assert.equal(agentOf('cargo test -p goose'), undefined, 'a package called goose is not the agent');
+  assert.equal(agentOf('echo "mkdir -p $HOME/.copilot"'), undefined);
+});
+
+test('installing an agent without a step that starts it is noted, not audited as an agent job', () => {
+  const out = auditWorkflow('.github/workflows/x.yml', job('      - run: npm install -g @anthropic-ai/claude-code\n      - run: node scripts/eval.js\n'));
+  assert.equal(out.agentJobs.length, 0);
+  assert.deepEqual(out.findings.map((f) => `${f.severity}:${f.rule}`), ['info:agent-installed-not-seen-running']);
+  const started = auditWorkflow('.github/workflows/x.yml', job('      - run: npm install -g @anthropic-ai/claude-code\n      - run: claude -p "hi" --allowedTools Read\n'));
+  assert.equal(started.agentJobs.length, 1);
+  assert.ok(!started.findings.some((f) => f.rule === 'agent-installed-not-seen-running'));
+  const publishing = auditWorkflow('.github/workflows/x.yml', job('      - run: gh release upload v1 dist/opencode-ai.tgz\n'));
+  assert.deepEqual(publishing.findings, [], 'naming the package without installing it is nothing');
+});
+
+test('holding only a signed identity is medium, and says why; add a write and it is high', () => {
+  const steps = '      - run: gemini -p "triage ${{ github.event.issue.title }}"\n';
+  const idOnly = auditWorkflow('.github/workflows/x.yml', job(steps, 'on: issues\npermissions:\n  id-token: write\n  contents: read'));
+  const f = idOnly.findings.find((x) => x.rule === 'outside-text-reaches-agent-with-access');
+  assert.equal(f?.severity, 'medium');
+  assert.match(f!.why, /signed identity/);
+  assert.match(f!.fix, /id-token/);
+  const withWrite = auditWorkflow('.github/workflows/x.yml', job(steps, 'on: issues\npermissions:\n  id-token: write\n  issues: write'));
+  assert.equal(withWrite.findings.find((x) => x.rule === 'outside-text-reaches-agent-with-access')?.severity, 'high');
+});
+
+test('a widened check is high only when the job holds something a fork would also get', () => {
+  const action = (perms: string, on: string) => `on: ${on}\npermissions:\n${perms}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: anthropics/claude-code-action@v1\n        with:\n          allowed_non_write_users: "*"\n          claude_args: --allowedTools Read\n`;
+  const sev = (perms: string, on: string) => auditWorkflow('.github/workflows/x.yml', action(perms, on)).findings.find((f) => f.rule === 'write-access-check-widened')?.severity;
+  assert.equal(sev('  contents: read', 'pull_request'), 'medium', 'nothing to hold');
+  assert.equal(sev('  issues: write', 'pull_request'), 'medium', 'a fork gets a read-only token here');
+  assert.equal(sev('  contents: read', 'issues'), 'medium', 'nothing to hold');
+  assert.equal(sev('  issues: write', 'issues'), 'high');
+});
+
+test('a condition on a job this one waits for counts, unless this job runs regardless', () => {
+  const wf = (agentIf: string) => `on: issue_comment\npermissions:\n  issues: write\njobs:\n  check:\n    if: github.event.comment.author_association == 'MEMBER'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  agent:\n    needs: check\n${agentIf}    runs-on: ubuntu-latest\n    steps:\n      - run: codex exec "answer"\n`;
+  const waits = auditWorkflow('.github/workflows/x.yml', wf(''));
+  assert.match(waits.agentJobs[0].gate ?? '', /^in job check: /);
+  assert.deepEqual(waits.findings.map((f) => `${f.severity}:${f.rule}`), ['medium:limited-start-outside-text']);
+  const regardless = auditWorkflow('.github/workflows/x.yml', wf('    if: always()\n'));
+  assert.equal(regardless.agentJobs[0].gate, null);
+  assert.equal(regardless.findings[0].rule, 'outside-text-reaches-agent-with-access');
+});
+
+const CALLED = `on:\n  workflow_call:\npermissions:\n  issues: write\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gemini -p "look at \${{ github.event.issue.title }}"\n`;
+
+test('a called workflow takes its triggers and its condition from the local workflow that calls it', () => {
+  const caller = (cond: string) => `on: issues\njobs:\n  go:\n${cond}    uses: ./.github/workflows/called.yml\n`;
+  const audit = (files: Record<string, string>) => auditRepo(Object.keys(files), (p) => files[p] ?? null);
+
+  const open = audit({ '.github/workflows/called.yml': CALLED, '.github/workflows/dispatch.yml': caller('') });
+  assert.deepEqual(open.agentJobs[0].outsiderTriggers, ['issues']);
+  assert.deepEqual(open.agentJobs[0].calledBy, ['.github/workflows/dispatch.yml: go']);
+  assert.equal(open.findings.find((f) => f.rule === 'outside-text-reaches-agent-with-access')?.severity, 'high');
+  assert.match(render(open, 'x'), /called by {8}\.github\/workflows\/dispatch\.yml: go/);
+
+  const gated = audit({ '.github/workflows/called.yml': CALLED, '.github/workflows/dispatch.yml': caller("    if: github.event.issue.author_association == 'OWNER'\n") });
+  assert.match(gated.agentJobs[0].gate ?? '', /^in \.github\/workflows\/dispatch\.yml, /);
+  // The text is still in the prompt, so it is still reported. The condition is shown beside it.
+  assert.equal(gated.findings.find((f) => f.rule === 'outside-text-reaches-agent-with-access')?.severity, 'high');
+
+  const mixed = audit({ '.github/workflows/called.yml': CALLED, '.github/workflows/a.yml': caller(''), '.github/workflows/b.yml': caller("    if: github.actor == 'me'\n") });
+  assert.equal(mixed.agentJobs[0].gate, null, 'one open caller is enough to start it');
+});
+
+test('a called workflow with no caller in the repository is medium and says the caller decides', () => {
+  const alone = auditRepo(['.github/workflows/called.yml'], () => CALLED);
+  const f = alone.findings.find((x) => x.rule === 'outside-text-reaches-agent-with-access');
+  assert.equal(f?.severity, 'medium');
+  assert.match(f!.why, /not in this repository/);
+  assert.deepEqual(alone.agentJobs[0].calledBy, []);
+});
+
+test('a large report reaches a program reading it whole, with the exit code still set', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-big-'));
+  try {
+    fs.mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
+    for (let i = 0; i < 400; i++) fs.writeFileSync(path.join(dir, `.github/workflows/w${i}.yml`), TRIAGE);
+    const { code, stdout } = await new Promise<{ code: number; stdout: string }>((resolve) => {
+      execFile(process.execPath, [path.join(import.meta.dirname, 'cli.ts'), dir, '--json'], { maxBuffer: 64 * 1024 * 1024 }, (err, out) => resolve({ code: (err as any)?.code ?? 0, stdout: out }));
+    });
+    assert.equal(code, 1);
+    assert.ok(stdout.length > 500_000, 'big enough to have been cut off before');
+    assert.equal(JSON.parse(stdout).agentJobs.length, 400);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an outsider field only counts on an event where an outsider wrote it', () => {
+  const steps = '      - run: codex exec "work on ${{ github.head_ref }} and ${{ github.event.issue.title }}"\n        env:\n          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}\n';
+  const scheduled = auditWorkflow('.github/workflows/x.yml', job(steps, 'on:\n  schedule:\n    - cron: "0 3 * * *"\n  workflow_dispatch:\npermissions:\n  contents: write'));
+  assert.deepEqual(scheduled.agentJobs[0].outsideText, []);
+  assert.deepEqual(scheduled.findings.map((f) => `${f.severity}:${f.rule}`), ['info:agent-with-access']);
+  const onIssues = auditWorkflow('.github/workflows/x.yml', job(steps, 'on: issues\npermissions:\n  contents: write'));
+  assert.equal(onIssues.agentJobs[0].outsideText.length, 2);
+
+  const afterRun = '      - run: codex exec "check ${{ github.event.workflow_run.display_title }}"\n';
+  assert.equal(auditWorkflow('.github/workflows/x.yml', job(afterRun, 'on:\n  workflow_run:\n    workflows: [CI]\npermissions:\n  contents: write')).agentJobs[0].outsideText.length, 1, 'the title of the run that just finished is the pull request title');
+  assert.equal(auditWorkflow('.github/workflows/x.yml', job(afterRun, 'on: workflow_dispatch\npermissions:\n  contents: write')).agentJobs[0].outsideText.length, 0);
+});
+
+test('a scope or key that only reaches the model is not counted as access', () => {
+  const steps = '      - run: copilot -p "triage ${{ github.event.issue.title }}"\n        env:\n          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}\n';
+  const out = auditWorkflow('.github/workflows/x.yml', job(steps, 'on: issues\npermissions:\n  contents: read\n  copilot-requests: write'));
+  assert.deepEqual(out.agentJobs[0].secrets, []);
+  assert.deepEqual(out.findings.map((f) => `${f.severity}:${f.rule}`), ['medium:outside-text-reaches-agent']);
 });
