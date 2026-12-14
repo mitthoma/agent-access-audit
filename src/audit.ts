@@ -36,6 +36,8 @@ export interface AgentJob {
   startedBy: string[];
   outsiderTriggers: string[];
   gate: string | null;
+  /** local workflows that call this one, as "file: job". Their triggers count as this job's. */
+  calledBy: string[];
   /** true when the agent action itself refuses people without write access */
   actionChecksWriteAccess: boolean;
   outsideText: { line: number; expression: string }[];
@@ -51,6 +53,14 @@ export interface Report {
   filesRead: string[];
 }
 
+/** A job in this repository that calls a workflow in this repository. */
+export interface Caller {
+  file: string;
+  job: string;
+  outsiderTriggers: string[];
+  gate: string | null;
+}
+
 /** Events a person with no access to the repository can cause. */
 const OUTSIDER_EVENTS = new Set([
   'issues', 'issue_comment', 'pull_request', 'pull_request_target', 'pull_request_review',
@@ -64,18 +74,30 @@ const AGENT_ACTIONS: [RegExp, string][] = [
   [/claude-code/i, 'Claude Code'], [/gemini-cli/i, 'Gemini CLI'], [/codex/i, 'Codex'], [/copilot/i, 'Copilot'],
   [/\baider\b/i, 'Aider'], [/openhands/i, 'OpenHands'], [/cursor/i, 'Cursor'], [/opencode/i, 'opencode'],
 ];
+// A command counts at the start of a line, after a shell separator, or at the end of a path (./bin/claude -p).
 const AGENT_COMMANDS: [RegExp, string][] = [
-  [/(^|[\s;&|(])claude\s+(-|["'$])/m, 'Claude Code'], [/(^|[\s;&|(])gemini\s+(-|["'$])/m, 'Gemini CLI'],
-  [/(^|[\s;&|(])codex\s+(exec|-|["'$])/m, 'Codex'], [/(^|[\s;&|(])aider\s/m, 'Aider'],
-  [/(^|[\s;&|(])cursor-agent\s/m, 'Cursor'], [/(^|[\s;&|(])opencode\s+run/m, 'opencode'],
+  [/(^|[\s;&|(/])claude\s+(-|["'$])/m, 'Claude Code'], [/(^|[\s;&|(/])gemini\s+(-|["'$])/m, 'Gemini CLI'],
+  [/(^|[\s;&|(/])codex\s+(exec|-|["'$])/m, 'Codex'], [/(^|[\s;&|(])aider\s/m, 'Aider'],
+  [/(^|[\s;&|(/])cursor-agent\s/m, 'Cursor'], [/(^|[\s;&|(/])opencode\s+(run|github)\b/m, 'opencode'],
+  [/(^|[\s;&|(/])goose\s+run\b/m, 'Goose'], [/(^|[\s;&|(/])cn\s+(-p|--print|remote)\b/m, 'Continue'],
+  // GH_AW_COPILOT_BIN is how a compiled GitHub Agentic Workflow starts the Copilot CLI.
+  [/(^|[\s;&|(/])copilot\s+(-p|--prompt|--allow-all-tools)\b|\bGH_AW_COPILOT_BIN=/m, 'Copilot'],
 ];
+/** Installing an agent's command-line tool. Seen without a step that starts it, a script is probably starting it. */
+const INSTALLER = String.raw`(?:^|[\s;&|(])(?:npm|pnpm|yarn|bun|npx|bunx|pip|pip3|pipx|uv)\b[^\n]*`;
+const AGENT_INSTALLS: [RegExp, string][] = ([
+  [String.raw`@anthropic-ai\/claude-code\b`, 'Claude Code'], [String.raw`@openai\/codex\b`, 'Codex'], [String.raw`@google\/gemini-cli\b`, 'Gemini CLI'],
+  [String.raw`@github\/copilot\b`, 'Copilot'], [String.raw`\bopencode-ai\b`, 'opencode'], [String.raw`\baider-(?:chat|install)\b`, 'Aider'],
+] as [string, string][]).map(([pkg, name]) => [new RegExp(INSTALLER + pkg, 'm'), name]);
 
 /** Text fields an outsider writes. Numbers and ids are left out: they cannot carry instructions. */
 const OUTSIDE_TEXT = /\$\{\{[^}]*\bgithub\.(?:head_ref|event\.(?:issue|pull_request|comment|review|review_comment|discussion|head_commit|commits|workflow_run)\b[^}]*\.(?:title|body|message|name|ref|label|email|display_title))\b[^}]*\}\}/g;
 
 const SECRET = /\$\{\{[^}]*\bsecrets\.([A-Za-z0-9_]+)[^}]*\}\}/g;
 /** Keys that let the agent reach its model. Expected in an agent job, so not counted as extra reach. */
-const MODEL_KEY = /^(ANTHROPIC|CLAUDE|OPENAI|GEMINI|GOOGLE_API|GOOGLE_GENAI|CODEX|OPENROUTER|CURSOR|AZURE_OPENAI)/i;
+const MODEL_KEY = /^(ANTHROPIC|CLAUDE|OPENAI|GEMINI|GOOGLE_API|GOOGLE_GENAI|CODEX|OPENROUTER|CURSOR|AZURE_OPENAI|COPILOT|AI_GATEWAY|FOUNDRY|MISTRAL|GROQ|XAI|OPENHANDS_API|LLM_API)/i;
+/** Token scopes that let the agent reach its model and nothing in the repository. Treated like a model key. */
+const MODEL_SCOPES = new Set(['copilot-requests', 'models']);
 /** The token GitHub hands every job. Its reach is what the permissions block says, which is reported separately. */
 const BUILT_IN = /^GITHUB_TOKEN$/i;
 
@@ -102,14 +124,48 @@ function writesOf(permissions: unknown): { shown: 'unset' | Record<string, strin
   return { shown: map, writes: Object.entries(map).filter(([, v]) => v === 'write').map(([k]) => k) };
 }
 
+/** The first condition, on this job or on a job it waits for, that limits who started the run. */
+function gateOf(id: string, jobs: Record<string, any>, seen = new Set<string>()): string | null {
+  const job = jobs?.[id];
+  if (!job || seen.has(id)) return null;
+  seen.add(id);
+  const own = typeof job.if === 'string' ? job.if : '';
+  if (GATE.test(own)) return seen.size === 1 ? own.trim() : `in job ${id}: ${own.trim()}`;
+  // always() and !cancelled() make a job run even when the job it waits for was skipped, so that job's condition proves nothing here.
+  if (/always\(\)|!\s*cancelled\(\)/.test(own)) return null;
+  const needs: string[] = Array.isArray(job.needs) ? job.needs.map(String) : typeof job.needs === 'string' ? [job.needs] : [];
+  for (const need of needs) {
+    const gate = gateOf(need, jobs, seen);
+    if (gate) return gate;
+  }
+  return null;
+}
+
+/** The jobs in one workflow that call another workflow in the same repository. */
+export function localCalls(file: string, text: string): { callee: string; caller: Caller }[] {
+  let root: any;
+  try { root = plain(parseDocument(text)); } catch { return []; }
+  if (!root || typeof root !== 'object' || !root.jobs || typeof root.jobs !== 'object') return [];
+  const outsiderTriggers = triggersOf(root.on ?? root.true).filter((t) => OUTSIDER_EVENTS.has(t));
+  const out: { callee: string; caller: Caller }[] = [];
+  for (const [id, job] of Object.entries<any>(root.jobs)) {
+    if (typeof job?.uses !== 'string' || !job.uses.startsWith('./')) continue;
+    out.push({ callee: job.uses.slice(2).split('@')[0], caller: { file, job: id, outsiderTriggers, gate: gateOf(id, root.jobs) } });
+  }
+  return out;
+}
+
 function agentIn(step: any): string | null {
   if (typeof step?.uses === 'string') for (const [re, name] of AGENT_ACTIONS) if (re.test(step.uses)) return name;
   if (typeof step?.run === 'string') for (const [re, name] of AGENT_COMMANDS) if (re.test(step.run)) return name;
   return null;
 }
 
-/** Audits one workflow file. `text` is its contents and `file` the path shown in the report. */
-export function auditWorkflow(file: string, text: string): Pick<Report, 'agentJobs' | 'findings' | 'notFollowed'> {
+/**
+ * Audits one workflow file. `text` is its contents and `file` the path shown in the report.
+ * `callers` are the local jobs that call this workflow, when it is one that others call.
+ */
+export function auditWorkflow(file: string, text: string, callers: Caller[] = []): Pick<Report, 'agentJobs' | 'findings' | 'notFollowed'> {
   const lines = new LineCounter();
   const doc = parseDocument(text, { lineCounter: lines });
   const out = { agentJobs: [] as AgentJob[], findings: [] as Finding[], notFollowed: [] as Report['notFollowed'] };
@@ -153,11 +209,27 @@ export function auditWorkflow(file: string, text: string): Pick<Report, 'agentJo
 
     const steps: any[] = Array.isArray(job.steps) ? job.steps : [];
     const agent = steps.map(agentIn).find(Boolean);
-    if (!agent) continue;
+    if (!agent) {
+      const commands = steps.map((st) => (typeof st?.run === 'string' ? st.run : '')).join('\n');
+      const installed = AGENT_INSTALLS.find(([re]) => re.test(commands));
+      if (installed) {
+        add({ severity: 'info', rule: 'agent-installed-not-seen-running', line: lineOf(installed[0]), what: `This job installs ${installed[1]}, but no step was seen starting it.`, why: 'A script or a test probably starts it. This audit reads workflow files, not the scripts they call, so the job was not checked as an agent job.', fix: 'Read the script it runs and ask the same three questions: who can start it, what can the token do, which secrets are in the job.' });
+      }
+      continue;
+    }
 
     const { shown, writes } = writesOf(job.permissions ?? root.permissions);
-    const outsiderTriggers = triggers.filter((t) => OUTSIDER_EVENTS.has(t));
-    const gate = typeof job.if === 'string' && GATE.test(job.if) ? job.if.trim() : null;
+    // A workflow that others call takes on the triggers of the local workflows that call it.
+    const called = triggers.includes('workflow_call');
+    const own = triggers.filter((t) => OUTSIDER_EVENTS.has(t));
+    const viaCallers = called ? callers : [];
+    const outsiderTriggers = [...new Set([...own, ...viaCallers.flatMap((c) => c.outsiderTriggers)])];
+    const openCallers = viaCallers.filter((c) => c.outsiderTriggers.length && !c.gate);
+    const gatedCaller = viaCallers.find((c) => c.outsiderTriggers.length && c.gate);
+    const gate = gateOf(id, root.jobs)
+      ?? (own.length === 0 && openCallers.length === 0 && gatedCaller ? `in ${gatedCaller.file}, ${gatedCaller.gate}` : null);
+    // Called, with no caller in this repository: who starts it, and whose text it reads, is decided somewhere this audit cannot see.
+    const callerUnknown = called && own.length === 0 && viaCallers.length === 0;
 
     // anthropics/claude-code-action refuses anyone without write access unless these inputs widen it
     // (its docs/security.md). That check lives in the action, so it is invisible in the workflow file.
@@ -168,20 +240,27 @@ export function auditWorkflow(file: string, text: string): Pick<Report, 'agentJo
     ] : [];
     const actionChecksWriteAccess = Boolean(official) && widened.length === 0;
 
+    // An expression only carries an outsider's text on an event where an outsider wrote that field.
+    // The same line in a workflow that only runs on a schedule is empty, so it is not counted.
     const outsideText: AgentJob['outsideText'] = [];
-    for (const m of body.matchAll(OUTSIDE_TEXT)) outsideText.push({ line: lineAt(start + m.index!), expression: m[0] });
+    for (const m of body.matchAll(OUTSIDE_TEXT)) {
+      const live = /event\.workflow_run\b/.test(m[0]) ? triggers.includes('workflow_run')
+        : /event\.(head_commit|commits)\b/.test(m[0]) ? triggers.includes('push') || outsiderTriggers.length > 0
+        : outsiderTriggers.length > 0 || callerUnknown;
+      if (live) outsideText.push({ line: lineAt(start + m.index!), expression: m[0] });
+    }
 
     const envText = `${JSON.stringify(root.env ?? {})}\n${body}`;
     const secrets = [...new Set([...envText.matchAll(SECRET)].map((m) => m[1]))].filter((s) => !MODEL_KEY.test(s) && !BUILT_IN.test(s));
 
-    out.agentJobs.push({ file, job: id, line: jobLine, agent, startedBy: triggers, outsiderTriggers, gate, actionChecksWriteAccess, outsideText, permissions: shown, writes, secrets });
+    out.agentJobs.push({ file, job: id, line: jobLine, agent, startedBy: triggers, outsiderTriggers, gate, calledBy: viaCallers.map((c) => `${c.file}: ${c.job}`), actionChecksWriteAccess, outsideText, permissions: shown, writes, secrets });
 
     // ---- the main question: can outside text reach an agent that holds something? ----
     const onlyForkLimited = outsiderTriggers.length > 0 && outsiderTriggers.every((t) => FORK_LIMITED.has(t));
     const limited = gate || actionChecksWriteAccess;
     const reach = outsideText.length > 0 || (outsiderTriggers.length > 0 && !limited);
     // id-token is not access to the repository. It lets the job ask GitHub for a signed statement of who it is.
-    const repoWrites = writes.filter((w) => w !== 'id-token');
+    const repoWrites = writes.filter((w) => w !== 'id-token' && !MODEL_SCOPES.has(w));
     const holds = [
       ...(repoWrites.length ? [`write access to ${repoWrites.join(', ')}`] : []),
       ...(writes.includes('id-token') ? ['the right to request a signed identity for this job (id-token), which other services may accept as a login'] : []),
@@ -191,15 +270,25 @@ export function auditWorkflow(file: string, text: string): Pick<Report, 'agentJo
     const how = outsideText.length
       ? `puts ${outsideText[0].expression} in front of it (line ${outsideText[0].line})`
       : `can be started by ${outsiderTriggers.join(', ')}`;
+    // High needs something this repository hands over: write access, a secret, or an unset token.
+    // A signed identity alone is rated medium, because what it unlocks is decided outside the repository.
+    const solid = repoWrites.length > 0 || secrets.length > 0 || shown === 'unset';
 
     if (reach && holds.length) {
+      const lower = (onlyForkLimited && !outsideText.length) || !solid || callerUnknown;
       add({
-        severity: onlyForkLimited && !outsideText.length ? 'medium' : 'high',
+        severity: lower ? 'medium' : 'high',
         rule: 'outside-text-reaches-agent-with-access',
         line: outsideText[0]?.line ?? jobLine,
         what: `This job runs ${agent}, ${how}, and holds ${holds.join(' and ')}.`,
-        why: 'An agent treats what it reads as instructions. Someone with no access to the repository can write that text, and the agent can act on it with what this job holds.',
-        fix: 'Split it: one job with no write access and no secrets runs the agent and produces a patch or a comment as a file. A second job, which never runs the agent, applies it. Or only run on text a maintainer wrote.',
+        why: callerUnknown
+          ? 'An agent treats what it reads as instructions. This workflow is started by another workflow that is not in this repository, so who can start it, and whose text that is, is decided there. Rated medium because this audit cannot see that side.'
+          : !solid
+            ? 'An agent treats what it reads as instructions, and someone with no access to the repository can write that text. All this job holds is a signed identity. What that unlocks is set by whoever accepts it, such as a cloud account, which this audit cannot see. Rated medium for that reason.'
+            : 'An agent treats what it reads as instructions. Someone with no access to the repository can write that text, and the agent can act on it with what this job holds.',
+        fix: !solid && !callerUnknown
+          ? 'Check what accepts this job\'s identity and what it is allowed to do there. If the agent does not need it, drop id-token: write.'
+          : 'Split it: one job with no write access and no secrets runs the agent and produces a patch or a comment as a file. A second job, which never runs the agent, applies it. Or only run on text a maintainer wrote.',
       });
     } else if (reach) {
       add({
@@ -215,7 +304,7 @@ export function auditWorkflow(file: string, text: string): Pick<Report, 'agentJo
         why: 'Who starts the agent and who wrote what it reads are different questions. When a maintainer asks it to look at an outsider\'s issue or pull request, that text is in front of an agent that holds all of this.',
         fix: 'Give the job only what the task needs. A job that answers questions needs no write access to code, and none of them need other secrets.',
       });
-    } else if (holds.length && (writes.length || secrets.length)) {
+    } else if (holds.length && (repoWrites.length || writes.includes('id-token') || secrets.length)) {
       add({
         severity: 'info', rule: 'agent-with-access', line: jobLine,
         what: `This job runs ${agent} and holds ${holds.join(' and ')}. ${gate ? 'A condition limits who can start it.' : 'Only people with access can start it.'}`,
@@ -225,7 +314,9 @@ export function auditWorkflow(file: string, text: string): Pick<Report, 'agentJo
     }
 
     if (widened.length && outsiderTriggers.length) {
-      add({ severity: 'high', rule: 'write-access-check-widened', line: lineOf(/allowed_non_write_users|allowed_bots/), what: `The action's own check on who may start it is widened (${widened.join(', ')}).`, why: 'By default the action refuses people without write access. With this, accounts with no access to the repository can give it a prompt.', fix: 'Remove the input, or name the specific accounts and keep this job\'s token read-only.' });
+      // High when the job holds something a fork's pull request would also get. With nothing to hold, or only on triggers where forks get a read-only token and no secrets, it is medium.
+      const widenedHigh = holds.length > 0 && !onlyForkLimited;
+      add({ severity: widenedHigh ? 'high' : 'medium', rule: 'write-access-check-widened', line: lineOf(/allowed_non_write_users|allowed_bots/), what: `The action's own check on who may start it is widened (${widened.join(', ')}).`, why: `By default the action refuses people without write access. With this, accounts with no access to the repository can give it a prompt.${widenedHigh ? '' : holds.length ? ' Rated medium because on these triggers a fork gets a read-only token and no secrets.' : ' Rated medium because this job holds no write access and no extra secrets.'}`, fix: 'Remove the input, or name the specific accounts and keep this job\'s token read-only.' });
     }
 
     if (triggers.includes('pull_request_target') && /ref:\s*\$\{\{[^}]*(head\.sha|head\.ref|head_ref)/.test(body)) {
@@ -293,12 +384,20 @@ const INSTRUCTIONS = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-in
 /** Audits a whole repository. `files` lists paths relative to its root; `read` returns a file's text or null. */
 export function auditRepo(files: string[], read: (path: string) => string | null): Report {
   const report: Report = { agentJobs: [], findings: [], notFollowed: [], filesRead: [] };
-  for (const file of files.filter((f) => WORKFLOW.test(f)).sort()) {
+  const workflows = files.filter((f) => WORKFLOW.test(f)).sort();
+  // First pass: which local workflows call which. One level only: a caller that is itself called is not followed further.
+  const callers = new Map<string, Caller[]>();
+  for (const file of workflows) {
+    const text = read(file);
+    if (text === null || !/uses:\s*['"]?\.\//.test(text)) continue;
+    for (const { callee, caller } of localCalls(file, text)) callers.set(callee, [...(callers.get(callee) ?? []), caller]);
+  }
+  for (const file of workflows) {
     const text = read(file);
     if (text === null) continue;
     report.filesRead.push(file);
     try {
-      const part = auditWorkflow(file, text);
+      const part = auditWorkflow(file, text, callers.get(file));
       report.agentJobs.push(...part.agentJobs);
       report.findings.push(...part.findings);
       report.notFollowed.push(...part.notFollowed);
@@ -333,6 +432,7 @@ export function render(report: Report, name: string): string {
       const perms = j.permissions === 'unset' ? 'not set (repository default applies)' : Object.entries(j.permissions).map(([k, v]) => `${k}: ${v}`).join(', ') || 'none';
       out.push(`  ${j.file}:${j.line}  job "${j.job}"  (${j.agent})`);
       out.push(`    started by       ${j.startedBy.join(', ') || 'nothing listed'}`);
+      if (j.calledBy.length) out.push(`    called by        ${j.calledBy.join('; ')}`);
       out.push(`    outsiders can    ${j.outsiderTriggers.length ? `${j.gate || j.actionChecksWriteAccess ? 'cause' : 'start it through'} ${j.outsiderTriggers.join(', ')}${j.gate ? ' (a condition limits who starts it)' : j.actionChecksWriteAccess ? ' (the action only answers people with write access)' : ''}` : 'not start it'}`);
       out.push(`    outside text     ${j.outsideText.length ? j.outsideText.map((t) => `line ${t.line} ${t.expression}`).join('; ') : 'none passed in'}`);
       out.push(`    token            ${perms}`);
@@ -355,6 +455,6 @@ export function render(report: Report, name: string): string {
   }
 
   out.push('WHAT THIS DID NOT CHECK', '');
-  out.push('  It read files. It did not ask GitHub for the repository\'s default token permission,', '  its branch protection, or who has access. It does not expand composite actions, and it', '  cannot see text an agent fetches for itself while running, such as an issue read with a', '  command. A clean report means these patterns were not found, not that the setup is safe.');
+  out.push('  It read files. It did not ask GitHub for the repository\'s default token permission,', '  its branch protection, or who has access. It does not expand composite actions or read', '  scripts a step runs, and it cannot see text an agent fetches for itself while running,', '  such as an issue read with a command. Where one workflow calls another, it follows one', '  level and does not work out which permissions pass down.', '  A clean report means these patterns were not found, not that the setup is safe.');
   return out.join('\n') + '\n';
 }

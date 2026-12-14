@@ -16,7 +16,7 @@ For every job that runs an agent:
 
 | Question | Where it looks |
 |---|---|
-| Who can start it? | The workflow's triggers, and any condition on the job |
+| Who can start it? | The workflow's triggers, any condition on the job or on a job it waits for, and the local workflow that calls it |
 | Can outside text reach it? | Issue, pull request, comment and commit text passed into the job |
 | What can its token do? | The `permissions` block, or the lack of one |
 | What else is in reach? | Secrets used in the same job, beyond the model key |
@@ -50,7 +50,7 @@ $ node src/cli.ts examples/risky
 
 ## What it knows about
 
-Agents started through an action or a command: Claude Code, Gemini CLI, Codex, Copilot, Aider, Cursor, OpenHands, opencode. Detection is by name, so a wrapper script that starts an agent is invisible to it.
+Agents started through an action or a command: Claude Code, Gemini CLI, Codex, Copilot (including the way GitHub's agentic workflows start it), Aider, Cursor, OpenHands, opencode, Goose, Continue. Detection is by name, so a wrapper script that starts an agent is invisible to it. When a job installs one of these and no step starts it, the report says so and says the job was not checked.
 
 One action gets special handling. `anthropics/claude-code-action` refuses people without write access by default, and that check is in the action's code, not the workflow file. The audit accounts for it, and flags the inputs that turn it off.
 
@@ -61,13 +61,15 @@ This is the part to read before trusting a clean report.
 - **It reads files and nothing else.** It does not ask GitHub what the repository's default token permission is, who has access, or how branches are protected. A job with no `permissions` block is reported as holding "whatever the default allows", because from the files that is all anyone can say.
 - **It does not follow workflows in other repositories.** They are listed under "not followed".
 - **It cannot see what an agent fetches for itself.** A prompt that says "read the newest issue" passes no outside text in the file. The audit still flags the job by its trigger, but a job a maintainer starts by hand that then reads issues looks clean.
-- **It does not expand composite actions** or read action source code.
-- **Severity is about the pattern, not a verdict.** Write access to issue labels and write access to code are both "write".
+- **It does not expand composite actions**, read action source code, or read the scripts a step runs.
+- **It follows a call to a local workflow one level.** It takes the caller's triggers and condition. It does not work out which permissions pass down.
+- **It does not know about a framework's own guards.** A compiled agentic workflow may sandbox its agent in ways the file does not make obvious.
+- **Severity is about the pattern, not a verdict.** Write access to issue labels and write access to code are both "write". A job that holds only a signed identity is rated medium, because what that unlocks is decided outside the repository.
 
 A clean report means these patterns were not found. It does not mean the setup is safe.
 
 ## Status
 
-First version. 17 tests. Tried against this repository, a deliberately bad example, and five real repositories.
+Second version. 29 tests. Run against this repository, a deliberately bad example, and 60 public projects. That run changed the tool in five places. The method and the list are in [`study/`](study/README.md).
 
 Mitchell Thomas
