@@ -68,8 +68,18 @@ This is the part to read before trusting a clean report.
 
 A clean report means these patterns were not found. It does not mean the setup is safe.
 
+## Checking my own repositories
+
+The first thing this should be trusted with is my own setup. [nightshift](https://github.com/mitthoma/nightshift) runs a coding agent against my repositories every night, which is exactly what this tool is for.
+
+`node suite/check.ts` fetches each repository in [`suite/repos.txt`](suite/repos.txt) as it is right now, audits it, and prints one line per repository. A scheduled workflow runs it every morning. It fails if anything high is found, or if a repository could not be read, since a repository nobody looked at is not a clean one. The totals go to [platform](https://github.com/mitthoma/platform), so there is a dated record of every morning's answer.
+
+On December 17, 2026: eight repositories, one job that runs an agent, nothing high or medium. Two low findings, both the same: a workflow that calls nightshift by branch name where a commit hash would be stricter. I own that repository and accept it.
+
+The limits in the section above apply to my repositories too. This says the patterns were not found. It does not say the setup is safe.
+
 ## Status
 
-Second version. 29 tests. Run against this repository, a deliberately bad example, and 60 public projects. That run changed the tool in five places. The method and the list are in [`study/`](study/README.md).
+Third version. 35 tests. Run against this repository, a deliberately bad example, and 60 public projects. That run changed the tool in five places. The method and the list are in [`study/`](study/README.md).
 
 Mitchell Thomas

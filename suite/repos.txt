@@ -1,0 +1,9 @@
+# The repositories checked every night, one per line.
+mitthoma/pq-tracker
+mitthoma/nightshift
+mitthoma/grounded
+mitthoma/platform
+mitthoma/datacentersnearme
+mitthoma/agent-access-audit
+mitthoma/mt-site
+mitthoma/mitthoma

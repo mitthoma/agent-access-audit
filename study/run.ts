@@ -10,17 +10,16 @@
 // project is run. Everything fetched, and the per-project results, go in
 // study/.work, which is not committed: the totals are what gets published.
 
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { auditRepo, type Report } from '../src/audit.ts';
+import { fetchInto, git, isRepoName } from '../src/fetch.ts';
 import { repoFiles } from '../src/files.ts';
 
 const here = import.meta.dirname;
 const work = path.join(here, '.work');
 const pinned = process.argv.includes('--pinned');
 const reuse = process.argv.includes('--reuse');
-const FOLDERS = ['.github', '.claude', '.cursor', '.vscode'];
 
 interface Project { group: string; repo: string; commit: string }
 
@@ -30,24 +29,11 @@ export function readProjects(file: string): Project[] {
   return rows.map((r) => ({ group: r[at('group')], repo: r[at('repo')], commit: r[at('commit')] }));
 }
 
-function git(dir: string, ...args: string[]): string {
-  // No prompts, no hooks from the fetched repository, no links, no other protocols.
-  return execFileSync('git', ['-C', dir, '-c', 'core.hooksPath=/dev/null', '-c', 'core.symlinks=false', '-c', 'protocol.file.allow=never', ...args],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).trim();
-}
-
 function fetchProject(p: Project): { dir: string; commit: string; date: string } {
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(p.repo)) throw new Error(`Not a repository name: ${p.repo}`);
+  if (!isRepoName(p.repo)) throw new Error(`Not a repository name: ${p.repo}`);
   const dir = path.join(work, 'repos', p.repo.replace('/', '__'));
   if (reuse && fs.existsSync(path.join(dir, '.git'))) return { dir, commit: git(dir, 'rev-parse', 'HEAD'), date: git(dir, 'log', '-1', '--format=%cI').slice(0, 10) };
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
-  git(dir, 'init', '-q');
-  git(dir, 'remote', 'add', 'origin', `https://github.com/${p.repo}`);
-  git(dir, 'sparse-checkout', 'set', ...FOLDERS);
-  git(dir, 'fetch', '-q', '--depth', '1', '--filter=blob:none', 'origin', pinned && /^[0-9a-f]{40}$/.test(p.commit) ? p.commit : 'HEAD');
-  git(dir, 'checkout', '-q', 'FETCH_HEAD');
-  return { dir, commit: git(dir, 'rev-parse', 'HEAD'), date: git(dir, 'log', '-1', '--format=%cI').slice(0, 10) };
+  return { dir, ...fetchInto(dir, p.repo, pinned && /^[0-9a-f]{40}$/.test(p.commit) ? p.commit : 'HEAD') };
 }
 
 export interface Row { group: string; repo: string; commit: string; date: string; workflows: number; report: Report | null; error?: string }

@@ -1,0 +1,33 @@
+name: Check my own repositories
+
+# Runs the audit over every repository in suite/repos.txt, as each is right
+# now, and sends the totals to the platform. Fails if anything high is found
+# or a repository cannot be read.
+
+on:
+  schedule:
+    - cron: '53 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Audit the suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      # The repositories are public and fetched without a token. Only the last step of the script, the send, uses a secret.
+      - name: Audit and send the totals
+        env:
+          PLATFORM_URL: ${{ vars.PLATFORM_URL }}
+          PLATFORM_REPORT_TOKEN: ${{ secrets.PLATFORM_REPORT_TOKEN }}
+        run: node suite/check.ts
